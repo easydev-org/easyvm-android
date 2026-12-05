@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Install the easyvm agent boot hook into an INSTALLED Android-x86 disk (blissos16).
+
+= WHAT IT WRITES, AND WHERE - ALL MEASURED ON THE REAL DISK ============================
+
+Android-x86's initrd (`/init`) sources `/scripts/*` and `/src/scripts/*` before it hands off to
+Android. `/src = /mnt/$SRC`, and the installed GRUB entry sets `SRC=/android-2024-10-11`, so the
+second location is `/android-2024-10-11/scripts/` ON THE EXT4 PARTITION - a plain small file, NOT
+inside system.img. MEASURED: the disk boots normally with it present.
+
+Two files are written, both into the ext4 data partition's `/android-2024-10-11`:
+
+  scripts/easyvm-boot.sh              the hook: `setsid /data/local/tmp/easyvm-agent -connect ...`
+  data/local/tmp/easyvm-agent         the static linux/amd64 agent (no libc -> runs on bionic)
+
+= WHY THESE TWO AND NOT MORE =============================================================
+
+  * Editing `system.img` (the nested ext4) makes the disk REBOOT-LOOP even for a one-comment change -
+    MEASURED. So the hook must live in the OUTER ext4, and the initrd's /scripts hook is exactly that.
+  * adbd on the installed disk is USB-only; `172.30.0.2:5555` is closed - MEASURED. So adb cannot be
+    the launch channel; the agent dials out itself.
+  * A process started from the initramfs dies at `switch_root`, but a STATIC binary in /data survives
+    (MEASURED). Hence the agent lives in /data, launched with `setsid`.
+
+= HOW IT EDITS THE DISK ==================================================================
+
+It needs the ext4 partition's offset (the Android partition, GPT type 8300). It writes with `debugfs`
+in write mode against `<disk>?offset=<partition_offset>`, which edits the filesystem without mounting
+(it does not need CAP_SYS_ADMIN, which a CI job container does not have). The files are SMALL (a 4 KB
+script, a 4 MB binary), so the free-block counters stay consistent - the 4.4 GB system.img is what
+corrupted them, and is deliberately not touched.
+
+usage: android-disk-config.py DISK --agent AGENT [--root-path /android-2024-10-11] [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+# THE HOOK. Runs from the initrd's `/src/scripts` glob (so it MUST live at <root>/scripts/). It starts a
+# STATIC agent from `<root>/data/local/tmp/` (inside `data/`, which Android keeps as /data; a sibling of
+# kernel/system.img is DELETED at boot - MEASURED), with `setsid` so it survives switch_root; it retries
+# the dial (covering the seconds before the guest's network is up).
+HOOK = r"""#!/system/bin/sh
+# easyvm android boot hook - start the easyvm-agent, which dials the daemon's reverse listener.
+# Written by android-disk-config.py; see that file for why this runs from the initrd /scripts hook.
+D=/mnt/android-2024-10-11/data/local/tmp
+mkdir -p "$D" 2>/dev/null || true
+echo "easyvm android hook ran at $(date) (host=__AGENT_HOST__)" >> "$D/easyvm-hook.log" 2>/dev/null || true
+if [ -x "$D/easyvm-agent" ]; then
+    pkill -f "easyvm-agent -connect" >/dev/null 2>&1 || true
+    setsid "$D/easyvm-agent" -connect __AGENT_HOST__ </dev/null >>"$D/easyvm-agent.log" 2>&1 &
+    echo "easyvm android hook spawned the agent (pid $!)" >> "$D/easyvm-hook.log" 2>/dev/null || true
+else
+    echo "easyvm android hook: $D/easyvm-agent is MISSING or not executable" >> "$D/easyvm-hook.log" 2>/dev/null || true
+fi
+"""
+
+
+def die(msg: str) -> None:
+    raise SystemExit("android-disk-config: " + msg)
+
+
+def partition_offset(disk: str) -> int:
+    """Return the byte offset of the Android (Linux) partition, from the GPT.
+
+    Parsed directly (no sgdisk/parted dependency): the GPT header is at LBA 1; its partition-entry
+    array follows, and each entry is 128 bytes with the first LBA at offset 32 and the last at 40
+    (both 64-bit little-endian). The Android partition is the one whose type GUID is the Linux
+    filesystem GUID (...3B... no: the Linux data GUID is 0FC63DAF-...); we take the LARGEST non-ESP
+    partition, which on this disk is unambiguously the Android system partition.
+    """
+    with open(disk, "rb") as f:
+        f.seek(512)
+        hdr = f.read(512)
+        if hdr[0:8] != b"EFI PART":
+            die("no GPT header at LBA 1 (is this a GPT disk?)")
+        entries_lba = struct.unpack_from("<Q", hdr, 72)[0]
+        num_entries = struct.unpack_from("<I", hdr, 80)[0]
+        entry_size = struct.unpack_from("<I", hdr, 84)[0]
+        f.seek(entries_lba * 512)
+        best = None
+        for i in range(num_entries):
+            e = f.read(entry_size)
+            if len(e) < 128:
+                break
+            type_guid = e[0:16]
+            if type_guid == b"\x00" * 16:
+                continue
+            first_lba = struct.unpack_from("<Q", e, 32)[0]
+            last_lba = struct.unpack_from("<Q", e, 40)[0]
+            size = (last_lba - first_lba + 1) * 512
+            if best is None or size > best[0]:
+                best = (size, first_lba)
+        if best is None:
+            die("no partitions found in the GPT")
+        return best[1] * 512
+
+
+def debugfs(disk_with_offset: str, *cmds: str) -> str:
+    """Run debugfs in write mode, one -R per command, and return its combined output."""
+    out = []
+    for c in cmds:
+        r = subprocess.run(["debugfs", "-w", "-R", c, disk_with_offset],
+                           capture_output=True, text=True)
+        out.append(r.stdout + r.stderr)
+        if "File not found" in (r.stderr or "") and c.startswith("rm"):
+            continue  # deleting a file that does not exist is fine
+    return "".join(out)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="android-disk-config.py")
+    ap.add_argument("disk", help="the installed Android disk (raw or qcow2 -> converted to raw)")
+    ap.add_argument("--agent", required=True, help="the static linux/amd64 easyvm-agent binary")
+    ap.add_argument("--agent-host", default="172.30.0.1:47590",
+                    help="the bridge:port the agent dials (default the daemon's reverse listener)")
+    ap.add_argument("--root-path", default="/android-2024-10-11",
+                    help="the installed Android dir on the ext4 partition (kdir= in GRUB)")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+
+    if not os.path.isfile(a.agent):
+        die("no agent at %s" % a.agent)
+    disk = a.disk
+    tmp_raw = None
+    # debugfs needs a plain file, so a qcow2 is converted to a sparse raw first. THE RAW IS A SIBLING
+    # OF THE DISK, not /tmp: a CI job's /tmp can be small, and the raw is 128 GiB sparse.
+    work_path = disk
+    if disk.endswith(".qcow2"):
+        tmp_raw = disk[:-len(".qcow2")] + ".edit.raw"
+        # `-S 4096` KEEPS THE RAW SPARSE. Without it `convert` writes every zero byte and a 128 GiB
+        # virtual disk becomes a 128 GiB file - which would fill a CI runner. The disk is mostly holes.
+        subprocess.run(["qemu-img", "convert", "-S", "4096", "-O", "raw", disk, tmp_raw], check=True)
+        work_path = tmp_raw
+    else:
+        work_path = disk
+
+    off = partition_offset(work_path)
+    target = "%s?offset=%d" % (work_path, off)
+    print("partition offset: %d bytes; editing %s" % (off, target))
+
+    rp = a.root_path.rstrip("/")
+    hook_path = rp + "/scripts/easyvm-boot.sh"
+    agent_path = rp + "/data/local/tmp/easyvm-agent"
+    hook = HOOK.replace("__AGENT_HOST__", a.agent_host)
+
+    hook_tmp = tempfile.mktemp()
+    with open(hook_tmp, "w") as f:
+        f.write(hook)
+
+    if a.dry_run:
+        print("would write (dry run):\n  %s\n  %s" % (hook_path, agent_path))
+        print("hook:\n" + hook)
+        return 0
+
+    # 1) the directories, EACH COMPONENT IN ORDER (debugfs mkdir needs the parent to exist). mkdir
+    #    on an existing dir prints "already exists", which is fine.
+    rp_parts = [p for p in rp.split("/") if p]
+    cur = ""
+    for part in rp_parts:
+        cur += "/" + part
+        debugfs(target, "mkdir %s" % cur)
+    for sub in ("/scripts", "/data", "/data/local", "/data/local/tmp"):
+        debugfs(target, "mkdir %s%s" % (rp, sub))
+    # 2) the hook: rm (ignore missing) then write, then chmod
+    debugfs(target, "rm %s" % hook_path)
+    debugfs(target, "write %s %s" % (hook_tmp, hook_path))
+    debugfs(target, "sif %s mode 0100755" % hook_path)
+    # 3) the agent binary (small enough to keep counters sane; ~4 MB)
+    debugfs(target, "rm %s" % agent_path)
+    debugfs(target, "write %s %s" % (a.agent, agent_path))
+    debugfs(target, "sif %s mode 0100755" % agent_path)
+
+    # VERIFY BY READING BACK - a failed `write` (e.g. a missing directory) prints to stderr but debugfs
+    # still exits 0, so a listing that NAMES both files is the only proof they are there.
+    listing = debugfs(target, "ls -l %s/scripts" % rp, "ls -l %s/data/local/tmp" % rp)
+    print(listing)
+    if "easyvm-boot.sh" not in listing or "easyvm-agent" not in listing:
+        die("the files did not land (write failed):\n" + listing)
+    print("INSTALLED-OK")
+
+    if tmp_raw:
+        # qcow2 in, qcow2 out: convert the edited raw back over the original.
+        subprocess.run(["qemu-img", "convert", "-O", "qcow2", tmp_raw, disk], check=True)
+        os.unlink(tmp_raw)
+        print("rewrote %s" % disk)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

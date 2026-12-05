@@ -1,38 +1,38 @@
 name: blissos16
 
-# BLISSOS 16.9.7 (ANDROID 13, x86_64), AS A CHAIN OF TWO JOBS.
+# BLISSOS 16.9.7 (ANDROID 13, x86_64), CONFIGURED OVER THE easyvm-agent REVERSE CHANNEL.
 #
-# TWO RATHER THAN THREE, AND THE MISSING LEG IS THE POINT. Every other operating system here has
-# install -> ssh -> vm-configure, because the installed system has no way in until a stage puts sshd
-# there. Android already has one:
+# = WHAT CHANGED, AND WHY ==============================================================
 #
-#	measured on a BlissOS guest this chain built
-#	sent     CNXN host::
-#	device   CNXN version=0x1000001 maxdata=4096
-#	         banner=...ro.product.model=Generic Android-x86_64
-#	         features=shell_v2,cmd,stat_v2,ls_v2,apex,abb,remount_shell,sendrecv_v2,...
+# This stage used to drive the guest entirely over adb (`blissos16/steps/vm-configure.walk`: adb_connect,
+# adb_privileged, `adb "<cmd>"`). It now uses the SAME reverse `-connect` agent channel the 12 Linux legs
+# use: the guest runs one easyvm-agent process that dials the daemon, and every command goes over it.
 #
-# adbd is running before anything else is, and it answers CNXN rather than AUTH because the image has
-# `ro.adb.secure=0`. So there is no stage whose job is to install a door - `vm-configure` walks
-# through the one that is already open.
+# ADB IS ONLY THE LAUNCHER. Android has no systemd, so there is no boot oneshot to install - the stage
+# boots the disk, waits for adbd, takes root (`ro.debuggable=1`, measured), and runs one command:
 #
-# THE ISO IS A BOOTABLE MEDIUM UNDER BOTH FIRMWARES, AND THAT IS MEASURED RATHER THAN ASSUMED. Its El
-# Torito catalog, read out of the file:
+#	adb shell "curl -fsS http://172.30.0.1:8080/shared/blissos16-bootstrap.sh | sh"
 #
-#	entry 0: x86 BIOS   bootable    image at LBA 7735  (isolinux)
-#	section: UEFI
-#	entry 2: (UEFI)     bootable    image at LBA 55    (30720 sectors = boot/grub/efi.img)
+# The bootstrap curls the static agent from the daemon's share and starts it with `-connect`. The guest
+# is MEASURED to have `/system/bin/curl` (578 KB, a real binary) on the published install disk, so it
+# fetches the agent itself exactly as every Linux leg does - NOTHING is pushed and the engine is
+# unchanged.
 #
-# `boot: os: android` with an `iso:` uses that: firmware finds the loader by itself, exactly as it does
-# for Windows and every Linux here. There is no `-kernel` in this chain and there is no reason for one.
+# = WHY stage-python.yml AND NOT stage.yml =============================================
 #
-# THE SHAPE IS THE ONE `freebsd.yml` USES AND FOR THE SAME REASON: `needs:` is what makes a leg wait for
-# the artifact the leg before it publishes. A parallel matrix asks for a tag that does not exist yet,
-# gets a 404, falls back to the install disk - which has no desktop - and burns its budget.
+# `stage.yml` drove the `.walk` language, which is being deleted. `stage-python.yml` runs a Python stage
+# in an easyvm-client container against a separate easyvm daemon that owns /dev/kvm - exactly what a
+# `vm.agent("/exec", ...)` stage needs. The 12 Linux legs moved to it; Android follows.
+#
+# = NO `bootstrap` MATRIX KEY =========================================================
+#
+# `matrix.bootstrap` makes stage-python install a *systemd/OpenRC/SysV oneshot* into the disk with
+# `tools/disk-config.py`. Android has none of those inits, and its root filesystem lives inside
+# `system.img`, so that step cannot and must not run. This leg leaves `bootstrap` UNSET; the STAGE
+# publishes the bootstrap script and the agent to the daemon's share itself (`vm.put_share`), which is
+# the one thing the Linux oneshot and this stage have in common: the guest fetches from the share.
 
 on:
-  # ONE STAGE, DISPATCHED BY HAND. This was a job inside `blissos16.yml`, where `needs:` decided the
-  # order; each stage is its own workflow now.
   workflow_dispatch:
     inputs:
       disks_repository:
@@ -54,20 +54,24 @@ permissions:
 
 jobs:
   vm:
-    uses: easydev-org/easyvm/.github/workflows/stage.yml@v0.0.4
+    uses: easydev-org/easyvm/.github/workflows/stage-python.yml@main
     secrets: inherit
     with:
-      image_repository: easydev-org/easyvm
-      image_tag: v0.0.4
-      disk_gb: "12"
+      daemon_image_tag: 2a781d8
+      client_image_tag: v0.0.5-raw
       group: blissos16-vm-configure
       disks_repository: ${{ inputs.disks_repository }}
+      user: vmuser
+      password: admin1
+      # A 12 GiB disk is what the Android install writes; keep the published-size floor modest because
+      # the install disk is already ~2 GiB compressed.
+      disk_gb: "12"
       stages: |
         [
           {
             "name": "android-blissos-vm",
-            "file": "blissos16/steps/vm-configure.walk",
-            "pull": "${{ inputs.from_tag }}",
+            "script": "blissos16/steps/vm-configure.py",
+            "assets": {"disk.qcow2": "${{ inputs.from_tag }}"},
             "out": "android-blissos-vm.qcow2",
             "publish": "android-blissos-vm",
             "timeout": 90
