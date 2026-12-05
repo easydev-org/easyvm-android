@@ -1,0 +1,33 @@
+name: dev-console
+
+# A ONE-HOUR RUNNER YOU CAN DRIVE FROM OUTSIDE, THROUGH relay.fenjin.org.
+#
+# `control` holds a live WebSocket to the relay; an operator joins the same session and runs arbitrary
+# shell lines in this job. The step stays open until max-seconds (3600) elapses, so there is a real
+# runner to develop in for an hour. The checkout sets up the git credential helper, so `git commit` /
+# `git push` typed into the console work with this workflow's token - changes made here land back in
+# the repository rather than vanishing when the job ends.
+#
+# Dispatch it, read the run id from the URL, then from anywhere:
+#   python3 control_cli.py --url wss://relay.fenjin.org/ws \
+#     --token "$CONTROL_RELAY_TOKEN" --session <run_id>-<run_attempt>
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  console:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: attach the one-hour dev console
+        uses: easydev-org/easyactions/control@main
+        with:
+          relay-url: wss://relay.fenjin.org/ws
+          token: ${{ secrets.CONTROL_RELAY_TOKEN }}
+          max-seconds: "3600"
