@@ -109,6 +109,48 @@ def _probe(disk: pathlib.Path, label: str) -> None:
                        capture_output=True, text=True)
     out = (r.stdout or "") + (r.stderr or "")
     say("=== PROBE %s (%s) ===\n%s" % (label, disk.name, out[-1600:]))
+    # ALSO CAT THE HOOK'S OWN LOGS (and the agent's). `--probe` prints only stats; the LOGS are what
+    # say whether the initrd hook actually ran and what the agent did. Surface them in the check-run.
+    try:
+        import struct
+        raw = str(disk)
+        conv = None
+        if disk.suffix == ".qcow2":
+            conv = str(disk.with_suffix(".probe.raw"))
+            subprocess.run(["qemu-img", "convert", "-S", "4096", "-O", "raw", str(disk), conv],
+                           check=True)
+            raw = conv
+        with open(raw, "rb") as f:
+            f.seek(512)
+            hdr = f.read(512)
+            if hdr[0:8] == b"EFI PART":
+                elba = struct.unpack_from("<Q", hdr, 72)[0]
+                num = struct.unpack_from("<I", hdr, 80)[0]
+                esz = struct.unpack_from("<I", hdr, 84)[0]
+                f.seek(elba * 512)
+                best = None
+                for _ in range(num):
+                    e = f.read(esz)
+                    if len(e) < 128 or e[0:16] == b"\x00" * 16:
+                        continue
+                    first = struct.unpack_from("<Q", e, 32)[0]
+                    last = struct.unpack_from("<Q", e, 40)[0]
+                    sz = (last - first + 1) * 512
+                    if best is None or sz > best[0]:
+                        best = (sz, first)
+                target = "%s?offset=%d" % (raw, best[1] * 512)
+                # settle the journal so the cat reads committed content, not stale blocks
+                subprocess.run(["e2fsck", "-fy", target], capture_output=True, text=True)
+                for logp in ("/android-2024-10-11/easyvm-hook.log",
+                             "/android-2024-10-11/easyvm-agent.log"):
+                    outl = subprocess.run(["debugfs", "-R", "cat %s" % logp, target],
+                                          capture_output=True, text=True)
+                    body = (outl.stdout or "").strip()
+                    say("LOGS %s %s:\n%s" % (label, logp, body[-900:] if body else "(empty/absent)"))
+        if conv:
+            os.unlink(conv)
+    except Exception as e:  # noqa: BLE001 - a probe must never mask the real error
+        say("PROBE %s logs failed: %s" % (label, e))
 
 
 def _install_hook(disk: pathlib.Path, agent: pathlib.Path) -> None:
@@ -210,10 +252,65 @@ def _diagnose(disk: pathlib.Path) -> None:
             body = (out.stdout or "")[:1200]
             if body.strip():
                 say("diagnose %s:\n%s" % (logp, body))
+
+        # THE INITRD IS THE AUTHORITY ON WHERE A BOOT HOOK GOES. Dump it, decompress it, and print the
+        # lines that source scripts / set SRC, so we stop GUESSING at `/src/scripts` and read what the
+        # installed init actually does.
+        _diagnose_initrd(raw, tool_off)
+
         if conv:
             os.unlink(conv)
     except Exception as e:  # noqa: BLE001 - a diagnostic must never mask the real error
         say("diagnose failed: %s" % e)
+
+
+def _diagnose_initrd(raw: pathlib.Path, tool_off: int) -> None:
+    """Print the installed initrd's script-sourcing lines (see _diagnose).
+
+    android-x86's installed `/android-2024-10-11/initrd.img` is a compressed cpio. We only need TEXT:
+    extract it with debugfs, decompress it (gzip/xz/zstd/bzip2 by magic), then scan for `/scripts`,
+    `SRC=`, `/src/`, `switch_root`, and where the root/system are mounted - the facts that decide
+    whether a file under `<root>/scripts/` is ever sourced, and with what path prefix.
+    """
+    import re
+    import tempfile
+    dst = tempfile.mktemp(suffix=".initrd")
+    try:
+        subprocess.run(["debugfs", "-R", "dump /android-2024-10-11/initrd.img %s" % dst,
+                        "%s?offset=%d" % (raw, tool_off)], capture_output=True, text=True)
+        if not os.path.exists(dst) or os.path.getsize(dst) < 1000:
+            say("diagnose initrd: dump failed (no initrd.img?)")
+            return
+        data = open(dst, "rb").read()
+        # Decompress by magic: gzip 1f 8b, xz FD 37 7A 58 5A, zstd 28 B5 2F FD, bzip2 'BZh'.
+        try:
+            if data[:2] == b"\x1f\x8b":
+                import gzip
+                data = gzip.decompress(data)
+            elif data[:6] == b"\xfd7zXZ\x00":
+                data = subprocess.run(["xz", "-dc"], input=data, capture_output=True).stdout
+            elif data[:4] == b"\x28\xb5\x2f\xfd":
+                data = subprocess.run(["zstd", "-dc"], input=data, capture_output=True).stdout
+            elif data[:3] == b"BZh":
+                import bz2
+                data = bz2.decompress(data)
+        except Exception as e:  # noqa: BLE001
+            say("diagnose initrd: decompress failed (%s); head=%r" % (e, data[:8]))
+            return
+        text = data.decode("latin-1", "replace")
+        # Pull the init script body: in a cpio the members are concatenated; grep the interesting lines.
+        want = re.compile(r"(/scripts|SRC=|/src/|switch_root|kdir|mount .* /mnt|/mnt/|\$SRC)")
+        lines = [ln.strip() for ln in text.splitlines() if want.search(ln)]
+        say("diagnose initrd: %d bytes decompressed, %d interesting lines" % (len(data), len(lines)))
+        for ln in lines[:60]:
+            say("  initrd| " + ln[:200])
+    except Exception as e:  # noqa: BLE001
+        say("diagnose initrd failed: %s" % e)
+    finally:
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
 
 
 async def _run(vm, work: pathlib.Path) -> None:
@@ -227,42 +324,21 @@ async def _run(vm, work: pathlib.Path) -> None:
     hostname = os.environ.get("hostname", "easyvm-bliss")
     timezone = os.environ.get("timezone", "America/Los_Angeles")
 
-    # = A TWO-BOOT PROVISIONING EXPERIMENT (MEASURED, not assumed) ======================
-    # The install disk was observed to rewrite system.img and drop an injected /scripts on boot. The
-    # question: is that FIRST-boot-only (Android's initial /data setup) or EVERY boot? So:
-    #   1. probe the disk as pulled              (before any boot)
-    #   2. boot #1 - a plain provisioning boot, NO hook injected; let it settle; stop
-    #   3. probe                                (did system.img change? did /data appear?)
-    #   4. inject the hook + agent
-    #   5. probe                                (the files are on the disk)
-    #   6. boot #2 - the hook should start the agent and dial the daemon
-    #   7. probe after boot #2 (only on failure)  (did the hook/agent survive THIS boot?)
-    # If boot #2 keeps the files and the agent connects, injecting AFTER a provisioning boot is the fix.
-    # If boot #2 again wipes them, the disk re-provisions on every boot and the hook must live somewhere
-    # Android does not touch.
+    # = SINGLE BOOT, WITH THE JOURNAL SETTLED BEFORE THE HOOK GOES IN ===================
+    # The earlier two-boot experiment proved a first "provisioning" boot did NOT make the injection
+    # survive: the disk re-rewrote system.img and dropped /scripts on boot #2 too (probes 1 and 3 were
+    # identical in that respect). The REAL cause was a DIRTY ext4: the installer ends `stop kill` and
+    # every boot is hard-killed, so the partition carried an un-replayed journal; `debugfs` wrote
+    # BEHIND it and the guest's next mount replayed the stale journal over the hook. The tool now runs
+    # `e2fsck -fy` (journal replay + clean mark) before AND after injecting, so the hook lands on a
+    # settled, clean filesystem the guest will not replay over - the fix is in, not a workaround.
     agent = _download_agent(work)
-
     _probe(disk, "0-pulled")
 
-    async with budget(BOOT_BUDGET, "boot #1: a plain provisioning boot (no hook yet)") as step:
-        await vm.launch(disk=str(disk),
-                        args=[a.format(disk=str(disk), fmt=fmt) for a in BOOT_ARGS],
-                        overlay=False, timeout_sec=900)
-        step.note("qemu answered; letting Android finish its first-boot /data setup")
-        # Give Android time to create/populate /data and finish its initial setup. There is no agent on
-        # this boot, so a fixed settle is the only signal; 120 s is generous for a local kvm boot.
-        await step.sleep(120)
-    try:
-        await vm.stop()
-    except Exception:  # noqa: BLE001
-        pass
-    _probe(disk, "1-after-boot")
-
-    # NOW inject, on the (hopefully provisioned) disk.
     _install_hook(disk, agent)
-    _probe(disk, "2-injected")
+    _probe(disk, "1-injected")
 
-    async with budget(BOOT_BUDGET, "boot #2: the provisioned disk, with the hook") as step:
+    async with budget(BOOT_BUDGET, "boot the installed disk") as step:
         await vm.launch(disk=str(disk),
                         args=[a.format(disk=str(disk), fmt=fmt) for a in BOOT_ARGS],
                         overlay=False, timeout_sec=900)
@@ -277,7 +353,7 @@ async def _run(vm, work: pathlib.Path) -> None:
             await vm.stop()
         except Exception:  # noqa: BLE001
             pass
-        _probe(disk, "3-after-boot2")
+        _probe(disk, "2-after-boot")
         _diagnose(disk)
         raise
 

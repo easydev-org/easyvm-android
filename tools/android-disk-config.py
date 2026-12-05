@@ -51,15 +51,28 @@ import tempfile
 HOOK = r"""#!/system/bin/sh
 # easyvm android boot hook - start the easyvm-agent, which dials the daemon's reverse listener.
 # Written by android-disk-config.py; see that file for why this runs from the initrd /scripts hook.
-R=/mnt/android-2024-10-11
-mount -o remount,rw /mnt 2>/dev/null || true
-echo "easyvm android hook ran at $(date) (host=__AGENT_HOST__)" >> "$R/easyvm-hook.log" 2>/dev/null || true
-if [ -x "$R/easyvm-agent" ]; then
-    pkill -f "easyvm-agent -connect" >/dev/null 2>&1 || true
-    setsid "$R/easyvm-agent" -connect __AGENT_HOST__ </dev/null >>"$R/easyvm-agent.log" 2>&1 &
-    echo "easyvm android hook spawned the agent (pid $!)" >> "$R/easyvm-hook.log" 2>/dev/null || true
+# The initrd set SRC to the installed Android dir and mounted its partition at /mnt, so /mnt/$SRC is
+# the same directory this script was sourced from. Fall back to the pinned name if SRC is unset.
+R="/mnt/${SRC:-android-2024-10-11}"
+# The initrd mounts the root partition; make it writable so the logs can be written.
+mount -o remount,rw /mnt 2>/dev/null || mount -o remount,rw "$R" 2>/dev/null || true
+L="$R/easyvm-hook.log"
+echo "easyvm android hook ran at $(date) (host=__AGENT_HOST__ src=${SRC:-unset})" >> "$L" 2>/dev/null || true
+if [ ! -e "$R/easyvm-agent" ]; then
+    echo "easyvm android hook: $R/easyvm-agent is MISSING" >> "$L" 2>/dev/null || true
 else
-    echo "easyvm android hook: $R/easyvm-agent is MISSING or not executable" >> "$R/easyvm-hook.log" 2>/dev/null || true
+    chmod 0755 "$R/easyvm-agent" 2>/dev/null || true
+    pkill -f "easyvm-agent -connect" >/dev/null 2>&1 || true
+    # Start the agent detached so it survives switch_root. A running executable keeps its inode open,
+    # and the partition stays mounted (it becomes /data), so the binary's pages stay readable.
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$R/easyvm-agent" -connect __AGENT_HOST__ </dev/null >>"$R/easyvm-agent.log" 2>&1 &
+    elif command -v nohup >/dev/null 2>&1; then
+        nohup "$R/easyvm-agent" -connect __AGENT_HOST__ </dev/null >>"$R/easyvm-agent.log" 2>&1 &
+    else
+        ( "$R/easyvm-agent" -connect __AGENT_HOST__ </dev/null >>"$R/easyvm-agent.log" 2>&1 & )
+    fi
+    echo "easyvm android hook spawned the agent (pid $!)" >> "$L" 2>/dev/null || true
 fi
 """
 
@@ -102,6 +115,26 @@ def partition_offset(disk: str) -> int:
         if best is None:
             die("no partitions found in the GPT")
         return best[1] * 512
+
+
+def fsck(target: str, label: str) -> str:
+    """REPLAY THE JOURNAL (e2fsck -fy) on the unmounted partition, then print the summary.
+
+    THIS IS WHY THE HOOK USED TO VANISH (MEASURED). The installer ends with `stop kill`, and every
+    boot in the pipeline is hard-killed, so the ext4 partition is almost always DIRTY with a pending
+    journal. `debugfs` writes straight to the filesystem, BEHIND that journal. On the next boot the
+    guest kernel REPLAYS the stale journal, which overwrites the very blocks/inodes debugfs placed -
+    so the injected hook is gone (MEASURED: the probe read back the SAME inode numbers we wrote, but
+    with an older size/owner/type, i.e. a journal/data mismatch). Running `e2fsck -fy` first commits
+    the pending journal and marks the fs clean, so (a) our writes land on settled metadata and (b) the
+    boot sees a clean fs and does NOT replay over them. `e2fsck` accepts the same `?offset=` form.
+    """
+    r = subprocess.run(["e2fsck", "-fy", target], capture_output=True, text=True)
+    out = (r.stdout or "") + (r.stderr or "")
+    # e2fsck exit codes: 0 clean, 1 corrected, 2 corrected+reboot; >2 is a real error.
+    if r.returncode not in (0, 1, 2):
+        die("e2fsck failed (%s) on the %s partition:\n%s" % (r.returncode, label, out[-2000:]))
+    return out
 
 
 def debugfs(disk_with_offset: str, *cmds: str) -> str:
@@ -156,9 +189,12 @@ def main(argv=None) -> int:
     agent_path = rp + "/easyvm-agent"
 
     if a.probe:
-        # REPORT, DON'T EDIT. system.img's size+mtime and whether scripts/ + the agent survived tell a
-        # two-boot test whether the disk re-provisions.
+        # REPORT, DON'T EDIT (beyond settling the journal). system.img's size+mtime and whether
+        # scripts/ + the agent survived tell a two-boot test whether the disk re-provisions. The fsck
+        # FIRST is essential: without it this reads a dirty fs whose journal has not been replayed, so
+        # the inodes/sizes it prints are not what the guest will see on the next (replaying) mount.
         print("PROBE target=%s" % target)
+        print("PROBE fsck: %s" % fsck(target, "probe").strip().replace("\n", " | ")[-400:])
         for p in ("%s/system.img" % rp, "%s/scripts/easyvm-boot.sh" % rp, "%s/easyvm-agent" % rp,
                   rp + "/scripts"):
             out = subprocess.run(["debugfs", "-R", "stat %s" % p, target],
@@ -174,6 +210,10 @@ def main(argv=None) -> int:
         return 0
 
     print("partition offset: %d bytes; editing %s" % (off, target))
+    # SETTLE THE JOURNAL BEFORE TOUCHING ANYTHING. See fsck(): a dirty fs (installer/boot hard-kill)
+    # would replay over our debugfs writes on the next mount and erase the hook. This also makes the
+    # read-back verification below trustworthy.
+    print("fsck: %s" % fsck(target, "inject").strip().replace("\n", " | ")[-400:])
     hook = HOOK.replace("__AGENT_HOST__", a.agent_host)
 
     hook_tmp = tempfile.mktemp()
@@ -202,6 +242,12 @@ def main(argv=None) -> int:
     debugfs(target, "rm %s" % agent_path)
     debugfs(target, "write %s %s" % (a.agent, agent_path))
     debugfs(target, "sif %s mode 0100755" % agent_path)
+
+    # SETTLE AGAIN, SO THE INJECTED STATE IS COMMITTED CLEAN. debugfs edits metadata/data directly; an
+    # e2fsck -fy now writes the superblock's clean state and a coherent summary, so the guest's first
+    # mount does NOT replay a journal over our files (the mechanism that erased the hook - MEASURED).
+    print("fsck after inject: %s"
+          % fsck(target, "after-inject").strip().replace("\n", " | ")[-400:])
 
     # VERIFY BY READING BACK - a failed `write` (e.g. a missing directory) prints to stderr but debugfs
     # still exits 0, so a listing that NAMES both files is the only proof they are there.
