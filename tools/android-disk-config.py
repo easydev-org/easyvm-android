@@ -81,8 +81,8 @@ def die(msg: str) -> None:
     raise SystemExit("android-disk-config: " + msg)
 
 
-def partition_offset(disk: str) -> int:
-    """Return the byte offset of the Android (Linux) partition, from the GPT.
+def partition_offset(disk: str) -> tuple[int, int]:
+    """Return (byte offset, byte size) of the Android (Linux) partition, from the GPT.
 
     Parsed directly (no sgdisk/parted dependency): the GPT header is at LBA 1; its partition-entry
     array follows, and each entry is 128 bytes with the first LBA at offset 32 and the last at 40
@@ -114,7 +114,37 @@ def partition_offset(disk: str) -> int:
                 best = (size, first_lba)
         if best is None:
             die("no partitions found in the GPT")
-        return best[1] * 512
+        return best[1] * 512, best[0]
+
+
+def extract_partition(work_path: str, off: int, size: int) -> str:
+    """Copy the partition out to its OWN file, so tools see it at offset 0.
+
+    WHY NOT `?offset=`: `debugfs` accepts `<disk>?offset=N`, but `e2fsck`'s JOURNAL RECOVERY re-opens
+    the filesystem BY LABEL and loses the offset - MEASURED: on a dirty fs it dies with `Bad magic
+    number in super-block while trying to re-open <label>`. Since replaying that journal is the WHOLE
+    POINT, the partition is extracted to a standalone sparse file (offset 0), fsck'd and edited there,
+    then written back. `conv=sparse` keeps the extract/writeback fast and hole-preserving.
+    """
+    part = work_path + ".part"
+    bs = 1048576 if off % 1048576 == 0 else 4096
+    if off % bs != 0:
+        die("partition offset %d is not %d-aligned" % (off, bs))
+    subprocess.run(["dd", "if=%s" % work_path, "of=%s" % part,
+                    "bs=%d" % bs, "skip=%d" % (off // bs),
+                    "count=%d" % ((size + bs - 1) // bs),
+                    "conv=sparse", "status=none"], check=True)
+    return part
+
+
+def writeback_partition(work_path: str, part: str, off: int) -> None:
+    """Copy the edited partition file back into the disk at `off`, sparse, then remove it."""
+    bs = 1048576 if off % 1048576 == 0 else 4096
+    subprocess.run(["dd", "if=%s" % part, "of=%s" % work_path,
+                    "bs=%d" % bs, "seek=%d" % (off // bs),
+                    "conv=notrunc,sparse", "status=none"], check=True)
+    os.unlink(part)
+
 
 
 def fsck(target: str, label: str) -> str:
@@ -163,9 +193,13 @@ def main(argv=None) -> int:
     # diagnosis for "does the disk re-provision on every boot".
     ap.add_argument("--probe", action="store_true",
                     help="print system.img stat + scripts/agent presence, change nothing")
+    # --logs: cat the hook's and the agent's own logs (from the partition) into stdout. Used by the
+    # stage on every probe so the check-run shows whether the initrd hook ran and what the agent said.
+    ap.add_argument("--logs", action="store_true",
+                    help="cat easyvm-hook.log + easyvm-agent.log, change nothing")
     a = ap.parse_args(argv)
 
-    if not a.probe and not os.path.isfile(a.agent):
+    if not a.probe and not a.logs and not os.path.isfile(a.agent):
         die("no agent at %s" % a.agent)
     disk = a.disk
     tmp_raw = None
@@ -181,8 +215,14 @@ def main(argv=None) -> int:
     else:
         work_path = disk
 
-    off = partition_offset(work_path)
-    target = "%s?offset=%d" % (work_path, off)
+    off, psize = partition_offset(work_path)
+    # EXTRACT TO A STANDALONE FILE (offset 0). e2fsck's journal replay re-opens by label and loses a
+    # `?offset=`, so it can only fsck a real partition device/file - see extract_partition(). We edit
+    # that file, then write it back below. `target` is just its path.
+    part = extract_partition(work_path, off, psize)
+    target = part
+    # From here on: `part` is the partition, and MUST be written back (even on --probe, because the
+    # extraction is a copy; but --probe only READS after fsck, so a writeback is optional there).
 
     rp = a.root_path.rstrip("/")
     hook_path = rp + "/scripts/easyvm-boot.sh"
@@ -207,6 +247,22 @@ def main(argv=None) -> int:
                 print("PROBE %s: present | %s" % (p, " ; ".join(keep)))
             else:
                 print("PROBE %s: ABSENT" % p)
+        os.unlink(part)
+        if tmp_raw:
+            os.unlink(tmp_raw)
+        return 0
+
+    if a.logs:
+        # SETTLE THE JOURNAL FIRST (a dirty fs hides the logs behind un-replayed metadata), then cat.
+        print("LOGS fsck: %s" % fsck(target, "logs").strip().replace("\n", " | ")[-300:])
+        for logp in ("%s/easyvm-hook.log" % rp, "%s/easyvm-agent.log" % rp):
+            out = subprocess.run(["debugfs", "-R", "cat %s" % logp, target],
+                                 capture_output=True, text=True)
+            body = (out.stdout or "").strip()
+            print("LOGS %s:\n%s" % (logp, body[-1500:] if body else "(empty/absent)"))
+        os.unlink(part)
+        if tmp_raw:
+            os.unlink(tmp_raw)
         return 0
 
     print("partition offset: %d bytes; editing %s" % (off, target))
@@ -223,14 +279,17 @@ def main(argv=None) -> int:
     if a.dry_run:
         print("would write (dry run):\n  %s\n  %s" % (hook_path, agent_path))
         print("hook:\n" + hook)
+        os.unlink(part)
+        if tmp_raw:
+            os.unlink(tmp_raw)
         return 0
 
     # 1) the directories, EACH COMPONENT IN ORDER (debugfs mkdir needs the parent to exist). mkdir
     #    on an existing dir prints "already exists", which is fine.
     rp_parts = [p for p in rp.split("/") if p]
     cur = ""
-    for part in rp_parts:
-        cur += "/" + part
+    for comp in rp_parts:
+        cur += "/" + comp
         debugfs(target, "mkdir %s" % cur)
     for sub in ("/scripts",):
         debugfs(target, "mkdir %s%s" % (rp, sub))
@@ -256,6 +315,9 @@ def main(argv=None) -> int:
     if "easyvm-boot.sh" not in listing or "easyvm-agent" not in listing:
         die("the files did not land (write failed):\n" + listing)
     print("INSTALLED-OK")
+
+    # WRITE THE EDITED PARTITION BACK INTO THE DISK at its offset, dropping the standalone copy.
+    writeback_partition(work_path, part, off)
 
     if tmp_raw:
         # qcow2 in, qcow2 out: convert the edited raw back over the original.

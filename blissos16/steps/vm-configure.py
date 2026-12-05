@@ -98,59 +98,19 @@ async def _agent(vm, line: str, timeout: float = 60.0):
 
 
 def _probe(disk: pathlib.Path, label: str) -> None:
-    """Print system.img stat + hook/agent presence (the tool's --probe), for the two-boot diagnosis.
+    """Print the partition state (the tool's --probe) AND the hook/agent logs (--logs).
 
-    THIS IS THE MEASUREMENT: if system.img's mtime/size changes across boot #2 and scripts/ + the agent
-    are gone, the disk re-provisions on EVERY boot; if boot #2 keeps them, the wipe was FIRST-boot-only
-    (Android's initial /data setup) and injecting after a provisioning boot is the fix.
+    THE MEASUREMENT: this is how we see what a boot did to the disk - whether system.img was rewritten,
+    whether the injected scripts/ + agent survived, and (from the logs) whether the initrd hook ran. It
+    runs the tool twice, both against the extracted partition the tool itself builds, so the offset and
+    the journal handling live in ONE place.
     """
     tool = REPO_ROOT / "tools/android-disk-config.py"
-    r = subprocess.run([sys.executable, str(tool), str(disk), "--probe"],
-                       capture_output=True, text=True)
-    out = (r.stdout or "") + (r.stderr or "")
-    say("=== PROBE %s (%s) ===\n%s" % (label, disk.name, out[-1600:]))
-    # ALSO CAT THE HOOK'S OWN LOGS (and the agent's). `--probe` prints only stats; the LOGS are what
-    # say whether the initrd hook actually ran and what the agent did. Surface them in the check-run.
-    try:
-        import struct
-        raw = str(disk)
-        conv = None
-        if disk.suffix == ".qcow2":
-            conv = str(disk.with_suffix(".probe.raw"))
-            subprocess.run(["qemu-img", "convert", "-S", "4096", "-O", "raw", str(disk), conv],
-                           check=True)
-            raw = conv
-        with open(raw, "rb") as f:
-            f.seek(512)
-            hdr = f.read(512)
-            if hdr[0:8] == b"EFI PART":
-                elba = struct.unpack_from("<Q", hdr, 72)[0]
-                num = struct.unpack_from("<I", hdr, 80)[0]
-                esz = struct.unpack_from("<I", hdr, 84)[0]
-                f.seek(elba * 512)
-                best = None
-                for _ in range(num):
-                    e = f.read(esz)
-                    if len(e) < 128 or e[0:16] == b"\x00" * 16:
-                        continue
-                    first = struct.unpack_from("<Q", e, 32)[0]
-                    last = struct.unpack_from("<Q", e, 40)[0]
-                    sz = (last - first + 1) * 512
-                    if best is None or sz > best[0]:
-                        best = (sz, first)
-                target = "%s?offset=%d" % (raw, best[1] * 512)
-                # settle the journal so the cat reads committed content, not stale blocks
-                subprocess.run(["e2fsck", "-fy", target], capture_output=True, text=True)
-                for logp in ("/android-2024-10-11/easyvm-hook.log",
-                             "/android-2024-10-11/easyvm-agent.log"):
-                    outl = subprocess.run(["debugfs", "-R", "cat %s" % logp, target],
-                                          capture_output=True, text=True)
-                    body = (outl.stdout or "").strip()
-                    say("LOGS %s %s:\n%s" % (label, logp, body[-900:] if body else "(empty/absent)"))
-        if conv:
-            os.unlink(conv)
-    except Exception as e:  # noqa: BLE001 - a probe must never mask the real error
-        say("PROBE %s logs failed: %s" % (label, e))
+    for flag in ("--probe", "--logs"):
+        r = subprocess.run([sys.executable, str(tool), str(disk), flag],
+                           capture_output=True, text=True)
+        out = (r.stdout or "") + (r.stderr or "")
+        say("=== %s %s (%s) ===\n%s" % (flag.lstrip("-").upper(), label, disk.name, out[-1800:]))
 
 
 def _install_hook(disk: pathlib.Path, agent: pathlib.Path) -> None:
