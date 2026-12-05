@@ -60,13 +60,13 @@ R="/mnt/${SRC:-android-2024-10-11}"
 mount -o remount,rw /mnt 2>/dev/null || true
 L="$R/easyvm-hook.log"
 echo "easyvm android hook sourced at $(date) (host=__AGENT_HOST__ src=${SRC:-unset})" >> "$L" 2>/dev/null || true
-if [ -x "$R/scripts/easyvm-switch.sh" ]; then
+if [ -x "$R/easyvm-switch.sh" ]; then
     # android-x86 init ends with: exec ${SWITCH:-switch_root} /android /init
-    SWITCH="$R/scripts/easyvm-switch.sh"
+    SWITCH="$R/easyvm-switch.sh"
     export SWITCH
     echo "easyvm android hook: SWITCH=$SWITCH" >> "$L" 2>/dev/null || true
 else
-    echo "easyvm android hook: $R/scripts/easyvm-switch.sh MISSING; boot unchanged" >> "$L" 2>/dev/null || true
+    echo "easyvm android hook: $R/easyvm-switch.sh MISSING; boot unchanged" >> "$L" 2>/dev/null || true
 fi
 """
 
@@ -77,6 +77,15 @@ fi
 SWITCH_SH = r"""#!/bin/busybox sh
 # easyvm switch: start the agent inside the FUTURE root, then do the real switch_root.
 # argv: $1 = new root (/android), $2 = init (/init). Written by android-disk-config.py.
+#
+# THIS FILE MUST NOT LIVE IN <root>/scripts/: the initrd SOURCES every /src/scripts/* file at boot, so a
+# wrapper there would run at load time with EMPTY $1/$2 and `exec switch_root "" ""` would kill the boot
+# (MEASURED: the agent never connected after such a run). It lives at <root>/easyvm-switch.sh, which is
+# never sourced, and the guard below refuses to act unless android-x86's init exec'd it with two args.
+if [ $# -lt 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
+    echo "easyvm-switch: refusing to run without (newroot, init) - sourced, not executed" >&2
+    return 0 2>/dev/null || exit 0
+fi
 NEWROOT="$1"
 INIT="$2"
 SRC="${SRC:-android-2024-10-11}"
@@ -328,8 +337,9 @@ def main(argv=None) -> int:
     debugfs(target, "write %s %s" % (hook_tmp, hook_path))
     debugfs(target, "sif %s mode 0100755" % hook_path)
     # 2b) the SWITCH wrapper the hook points android-x86's init at. It starts the agent INSIDE /android
-    #     (so it can exec /system/bin/sh) and then does the normal switch_root.
-    switch_path = rp + "/scripts/easyvm-switch.sh"
+    #     (so it can exec /system/bin/sh) and then does the normal switch_root. AT THE TOP LEVEL, NOT IN
+    #     scripts/: the initrd SOURCES scripts/* - a wrapper there would run at load time with no args.
+    switch_path = rp + "/easyvm-switch.sh"
     switch_tmp = tempfile.mktemp()
     with open(switch_tmp, "w") as f:
         f.write(SWITCH_SH.replace("__AGENT_HOST__", a.agent_host))
@@ -348,7 +358,8 @@ def main(argv=None) -> int:
           % fsck(target, "after-inject").strip().replace("\n", " | ")[-400:])
 
     # VERIFY BY READING BACK - a failed `write` (e.g. a missing directory) prints to stderr but debugfs
-    # still exits 0, so a listing that NAMES both files is the only proof they are there.
+    # still exits 0, so a listing that NAMES every file is the only proof they are there. The switch is
+    # at the TOP LEVEL (never sourced), the hook+agent under scripts/ and the root.
     listing = debugfs(target, "ls -l %s/scripts" % rp, "ls -l %s" % rp)
     print(listing)
     if ("easyvm-boot.sh" not in listing or "easyvm-agent" not in listing
