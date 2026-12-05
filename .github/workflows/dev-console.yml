@@ -11,7 +11,12 @@ name: dev-console
 # refuses to start if the dispatch `name` is empty - so a schedule or push can never open a console, and
 # a dispatch cannot forget the name. The operator then joins with that exact name.
 #
-# The relay address is a repository secret (CONTROL_RELAY_URL); do not put it in this file.
+# = NO SECRET IS STORED, AND NONE IS COMMITTED =============================================
+#
+# The relay ADDRESS is a dispatch input (`relay_url`), typed each time - it is NOT a repository secret
+# and NOT written in this file. The runner-side `control` action takes NO token at all (it is the side
+# being driven); only the operator's own CLI needs the token, and that stays with the operator outside
+# GitHub. So this repo carries no credential for the console.
 
 on:
   workflow_dispatch:
@@ -20,6 +25,13 @@ on:
         description: "the console name the operator will join (required)"
         required: true
         type: string
+      relay_url:
+        description: "the relay wss:// address (typed each time; not stored)"
+        required: true
+        type: string
+      hold_seconds:
+        description: "how long to keep the runner alive"
+        default: "3540"
 
 permissions:
   contents: write
@@ -34,11 +46,10 @@ jobs:
       - name: attach the one-hour dev console
         uses: easydev-org/easyactions/control@main
         with:
-          relay-url: ${{ secrets.CONTROL_RELAY_URL }}
+          relay-url: ${{ inputs.relay_url }}
           max-seconds: "3600"
 
       - name: hold the runner while the operator works
-        # THE CONTROL STEP RETURNS IMMEDIATELY (its agent is backgrounded). Without this the job has no
-        # steps left and ENDS, tearing down the agent and the runner with it. Hold a little under the
-        # agent's max-seconds so the operator's channel outlives the holder's sleep ordering.
-        run: sleep 3540
+        # THE CONTROL STEP RETURNS IMMEDIATELY (its agent is backgrounded). Without a following step the
+        # job ends and tears the agent and runner down with it.
+        run: sleep ${{ inputs.hold_seconds }}
