@@ -36,3 +36,9 @@ jobs:
         with:
           relay-url: ${{ secrets.CONTROL_RELAY_URL }}
           max-seconds: "3600"
+
+      - name: hold the runner while the operator works
+        # THE CONTROL STEP RETURNS IMMEDIATELY (its agent is backgrounded). Without this the job has no
+        # steps left and ENDS, tearing down the agent and the runner with it. Hold a little under the
+        # agent's max-seconds so the operator's channel outlives the holder's sleep ordering.
+        run: sleep 3540
