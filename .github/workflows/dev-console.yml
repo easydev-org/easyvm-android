@@ -1,37 +1,38 @@
 name: dev-console
 
-# A ONE-HOUR RUNNER YOU CAN DRIVE FROM OUTSIDE, MANUALLY.
+# A ONE-HOUR RUNNER YOU CAN DRIVE FROM OUTSIDE, MANUALLY, VIA ghactrl.
 #
-# `control` holds a live channel to the relay; an operator joins by the NAME you type when dispatching
-# and runs arbitrary shell lines in this job. The step returns at once and its agent stays for the rest
-# of the job (up to max-seconds), so there is a real runner to work in. The checkout sets up the git
-# credential helper, so `git commit` / `git push` typed into the console work with this workflow's token.
+# A ghactrl-cli dispatch supplies three inputs (it mints the secret from the server first):
+#   jobname  the console name AND the public subdomain <jobname>.<visitor domain>
+#   secret   a one-time secret bound to {jobname,user}; single use, ~10 min
+#   server   the wss:// address of the ghactrl-server
 #
-# DISPATCH IT BY HAND, AND ALWAYS GIVE A NAME. The action refuses to start on any non-manual run and
-# refuses to start if the dispatch `name` is empty - so a schedule or push can never open a console, and
-# a dispatch cannot forget the name. The operator then joins with that exact name.
+# The control action downloads ghactrl-agent (the right platform), which connects OUT with the secret,
+# adopts this job's registered git identity, serves the console, and forwards a local service if a
+# proxy-target is given. The step returns at once; the agent runs for the rest of the job. The checkout
+# sets the git credential helper, so commits made through the console push with this workflow's token.
 #
-# = NO SECRET IS STORED, AND NONE IS COMMITTED =============================================
-#
-# The relay ADDRESS is a dispatch input (`relay_url`), typed each time - it is NOT a repository secret
-# and NOT written in this file. The runner-side `control` action takes NO token at all (it is the side
-# being driven); only the operator's own CLI needs the token, and that stays with the operator outside
-# GitHub. So this repo carries no credential for the console.
+# The relay address and the secret are NOT in this file: they arrive as dispatch inputs.
 
 on:
   workflow_dispatch:
     inputs:
-      name:
-        description: "the console name the operator will join (required)"
+      jobname:
+        description: "console name + subdomain (required)"
         required: true
         type: string
-      relay_url:
-        description: "the relay wss:// address (typed each time; not stored)"
+      secret:
+        description: "one-time secret (required)"
         required: true
         type: string
-      hold_seconds:
-        description: "how long to keep the runner alive"
-        default: "3540"
+      server:
+        description: "wss://<relay>/ws (required)"
+        required: true
+        type: string
+      proxy-target:
+        description: "optional local service to publish, e.g. http://localhost:8080"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -43,13 +44,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: attach the one-hour dev console
+      - name: start ghactrl-agent
         uses: easydev-org/easyactions/control@main
         with:
-          relay-url: ${{ inputs.relay_url }}
-          max-seconds: "3600"
-
-      - name: hold the runner while the operator works
-        # THE CONTROL STEP RETURNS IMMEDIATELY (its agent is backgrounded). Without a following step the
-        # job ends and tears the agent and runner down with it.
-        run: sleep ${{ inputs.hold_seconds }}
+          release: v0.0.1
+          proxy-target: ${{ github.event.inputs.proxy-target }}
