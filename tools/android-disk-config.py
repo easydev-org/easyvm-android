@@ -44,36 +44,65 @@ import sys
 import tempfile
 
 # THE HOOK. Runs from the initrd's `/src/scripts` glob (SRC=/android-2024-10-11, so it lives at
-# <root>/scripts/). The initrd mounts the partition READ-ONLY, so it remounts rw first (for the logs).
-# The agent is a STATIC binary at <root>/easyvm-agent (a plain file at the top of <root>, which SURVIVES
-# a boot - MEASURED; `data/local/tmp` and a sibling dir do NOT). `setsid` survives switch_root; it
-# retries the dial, covering the seconds before Android's DHCP brings the network up.
+# <root>/scripts/). It ONLY arms the switch: it sets SWITCH to easyvm-switch.sh, which android-x86's
+# init runs as its very last act (`exec ${SWITCH:-switch_root} /android /init`).
+#
+# WHY NOT START THE AGENT HERE (MEASURED): the initrd ends with `switch_root /android /init`, which
+# DELETES this initramfs. A process started here keeps the now-deleted root: it can make syscalls (its
+# pages are in memory) but CANNOT exec a shell - the agent's per-exec defaultShell() stats /bin/sh and
+# /system/bin/sh, and BOTH are gone with the initramfs. MEASURED failure: `fork/exec /bin/sh: no such
+# file or directory` even though /healthz (no shell) answered. So the agent must run inside /android,
+# which is the vfsmount switch_root moves to `/`. easyvm-switch.sh does exactly that.
 HOOK = r"""#!/system/bin/sh
-# easyvm android boot hook - start the easyvm-agent, which dials the daemon's reverse listener.
-# Written by android-disk-config.py; see that file for why this runs from the initrd /scripts hook.
-# The initrd set SRC to the installed Android dir and mounted its partition at /mnt, so /mnt/$SRC is
-# the same directory this script was sourced from. Fall back to the pinned name if SRC is unset.
+# easyvm android boot hook - arm a switch wrapper that starts the agent inside /android.
+# Written by android-disk-config.py; sourced by the android-x86 initrd's /src/scripts loop.
 R="/mnt/${SRC:-android-2024-10-11}"
-# The initrd mounts the root partition; make it writable so the logs can be written.
-mount -o remount,rw /mnt 2>/dev/null || mount -o remount,rw "$R" 2>/dev/null || true
+mount -o remount,rw /mnt 2>/dev/null || true
 L="$R/easyvm-hook.log"
-echo "easyvm android hook ran at $(date) (host=__AGENT_HOST__ src=${SRC:-unset})" >> "$L" 2>/dev/null || true
-if [ ! -e "$R/easyvm-agent" ]; then
-    echo "easyvm android hook: $R/easyvm-agent is MISSING" >> "$L" 2>/dev/null || true
+echo "easyvm android hook sourced at $(date) (host=__AGENT_HOST__ src=${SRC:-unset})" >> "$L" 2>/dev/null || true
+if [ -x "$R/scripts/easyvm-switch.sh" ]; then
+    # android-x86 init ends with: exec ${SWITCH:-switch_root} /android /init
+    SWITCH="$R/scripts/easyvm-switch.sh"
+    export SWITCH
+    echo "easyvm android hook: SWITCH=$SWITCH" >> "$L" 2>/dev/null || true
 else
-    chmod 0755 "$R/easyvm-agent" 2>/dev/null || true
-    pkill -f "easyvm-agent -connect" >/dev/null 2>&1 || true
-    # Start the agent detached so it survives switch_root. A running executable keeps its inode open,
-    # and the partition stays mounted (it becomes /data), so the binary's pages stay readable.
-    if command -v setsid >/dev/null 2>&1; then
-        setsid "$R/easyvm-agent" -connect __AGENT_HOST__ </dev/null >>"$R/easyvm-agent.log" 2>&1 &
-    elif command -v nohup >/dev/null 2>&1; then
-        nohup "$R/easyvm-agent" -connect __AGENT_HOST__ </dev/null >>"$R/easyvm-agent.log" 2>&1 &
-    else
-        ( "$R/easyvm-agent" -connect __AGENT_HOST__ </dev/null >>"$R/easyvm-agent.log" 2>&1 & )
-    fi
-    echo "easyvm android hook spawned the agent (pid $!)" >> "$L" 2>/dev/null || true
+    echo "easyvm android hook: $R/scripts/easyvm-switch.sh MISSING; boot unchanged" >> "$L" 2>/dev/null || true
 fi
+"""
+
+# THE SWITCH. android-x86's init execs this as `easyvm-switch.sh /android /init` (its last line). It
+# starts the agent INSIDE the new root (chroot into $1), then performs the normal switch so Android boots
+# exactly as before. The agent binary is copied to $1/data first: /android is the read-only system.img,
+# but mount_data has bound our writable partition's data dir at /android/data by now.
+SWITCH_SH = r"""#!/bin/busybox sh
+# easyvm switch: start the agent inside the FUTURE root, then do the real switch_root.
+# argv: $1 = new root (/android), $2 = init (/init). Written by android-disk-config.py.
+NEWROOT="$1"
+INIT="$2"
+SRC="${SRC:-android-2024-10-11}"
+LOG="/mnt/$SRC/easyvm-hook.log"
+say() { echo "easyvm-switch: $*" >> "$LOG" 2>/dev/null || true; }
+say "entered (newroot=$NEWROOT init=$INIT)"
+# THE AGENT MUST LIVE IN $NEWROOT TO SURVIVE switch_root AND TO EXEC /system/bin/sh. /android is a
+# read-only system.img, but $NEWROOT/data is our writable partition (bound by mount_data).
+if [ -x "$NEWROOT/system/bin/sh" ]; then
+    if cp "/mnt/$SRC/easyvm-agent" "$NEWROOT/data/easyvm-agent" 2>/dev/null; then
+        chmod 0755 "$NEWROOT/data/easyvm-agent" 2>/dev/null
+        # chroot so the agent's root IS the new root: after switch_root moves this vfsmount to `/`, the
+        # agent's /system/bin/sh resolves and its defaultShell() picks it (not the deleted /bin/sh).
+        ( chroot "$NEWROOT" /data/easyvm-agent -connect __AGENT_HOST__ \
+              >"$NEWROOT/data/easyvm-agent.log" 2>&1 & ) 
+        say "started agent chrooted into $NEWROOT (binary at /data/easyvm-agent)"
+    else
+        say "could not copy the agent into $NEWROOT/data"
+    fi
+else
+    say "no $NEWROOT/system/bin/sh; starting un-chrooted (exec may fail)"
+    ( "/mnt/$SRC/easyvm-agent" -connect __AGENT_HOST__ >"/mnt/$SRC/easyvm-agent.log" 2>&1 & )
+fi
+# DO THE REAL SWITCH, exactly as android-x86's init would have.
+say "exec switch_root $NEWROOT $INIT"
+exec switch_root "$NEWROOT" "$INIT"
 """
 
 
@@ -255,7 +284,8 @@ def main(argv=None) -> int:
     if a.logs:
         # SETTLE THE JOURNAL FIRST (a dirty fs hides the logs behind un-replayed metadata), then cat.
         print("LOGS fsck: %s" % fsck(target, "logs").strip().replace("\n", " | ")[-300:])
-        for logp in ("%s/easyvm-hook.log" % rp, "%s/easyvm-agent.log" % rp):
+        for logp in ("%s/easyvm-hook.log" % rp, "%s/easyvm-agent.log" % rp,
+                     "%s/data/easyvm-agent.log" % rp):
             out = subprocess.run(["debugfs", "-R", "cat %s" % logp, target],
                                  capture_output=True, text=True)
             body = (out.stdout or "").strip()
@@ -297,6 +327,15 @@ def main(argv=None) -> int:
     debugfs(target, "rm %s" % hook_path)
     debugfs(target, "write %s %s" % (hook_tmp, hook_path))
     debugfs(target, "sif %s mode 0100755" % hook_path)
+    # 2b) the SWITCH wrapper the hook points android-x86's init at. It starts the agent INSIDE /android
+    #     (so it can exec /system/bin/sh) and then does the normal switch_root.
+    switch_path = rp + "/scripts/easyvm-switch.sh"
+    switch_tmp = tempfile.mktemp()
+    with open(switch_tmp, "w") as f:
+        f.write(SWITCH_SH.replace("__AGENT_HOST__", a.agent_host))
+    debugfs(target, "rm %s" % switch_path)
+    debugfs(target, "write %s %s" % (switch_tmp, switch_path))
+    debugfs(target, "sif %s mode 0100755" % switch_path)
     # 3) the agent binary (small enough to keep counters sane; ~4 MB)
     debugfs(target, "rm %s" % agent_path)
     debugfs(target, "write %s %s" % (a.agent, agent_path))
@@ -312,7 +351,8 @@ def main(argv=None) -> int:
     # still exits 0, so a listing that NAMES both files is the only proof they are there.
     listing = debugfs(target, "ls -l %s/scripts" % rp, "ls -l %s" % rp)
     print(listing)
-    if "easyvm-boot.sh" not in listing or "easyvm-agent" not in listing:
+    if ("easyvm-boot.sh" not in listing or "easyvm-agent" not in listing
+            or "easyvm-switch.sh" not in listing):
         die("the files did not land (write failed):\n" + listing)
     print("INSTALLED-OK")
 
