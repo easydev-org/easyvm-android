@@ -1,19 +1,25 @@
 name: dev-console
 
-# A ONE-HOUR RUNNER YOU CAN DRIVE FROM OUTSIDE, THROUGH relay.fenjin.org.
+# A ONE-HOUR RUNNER YOU CAN DRIVE FROM OUTSIDE, MANUALLY.
 #
-# `control` holds a live WebSocket to the relay; an operator joins the same session and runs arbitrary
-# shell lines in this job. The step stays open until max-seconds (3600) elapses, so there is a real
-# runner to develop in for an hour. The checkout sets up the git credential helper, so `git commit` /
-# `git push` typed into the console work with this workflow's token - changes made here land back in
-# the repository rather than vanishing when the job ends.
+# `control` holds a live channel to the relay; an operator joins by the NAME you type when dispatching
+# and runs arbitrary shell lines in this job. The step returns at once and its agent stays for the rest
+# of the job (up to max-seconds), so there is a real runner to work in. The checkout sets up the git
+# credential helper, so `git commit` / `git push` typed into the console work with this workflow's token.
 #
-# Dispatch it, read the run id from the URL, then from anywhere:
-#   python3 control_cli.py --url wss://relay.fenjin.org/ws \
-#     --token "$CONTROL_RELAY_TOKEN" --session <run_id>-<run_attempt>
+# DISPATCH IT BY HAND, AND ALWAYS GIVE A NAME. The action refuses to start on any non-manual run and
+# refuses to start if the dispatch `name` is empty - so a schedule or push can never open a console, and
+# a dispatch cannot forget the name. The operator then joins with that exact name.
+#
+# The relay address is a repository secret (CONTROL_RELAY_URL); do not put it in this file.
 
 on:
   workflow_dispatch:
+    inputs:
+      name:
+        description: "the console name the operator will join (required)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -28,6 +34,5 @@ jobs:
       - name: attach the one-hour dev console
         uses: easydev-org/easyactions/control@main
         with:
-          relay-url: wss://relay.fenjin.org/ws
-          token: ${{ secrets.CONTROL_RELAY_TOKEN }}
+          relay-url: ${{ secrets.CONTROL_RELAY_URL }}
           max-seconds: "3600"
