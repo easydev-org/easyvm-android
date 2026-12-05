@@ -1,21 +1,18 @@
 name: dev-console
 
-# A LIVE CONSOLE INSIDE A REAL RUNNER, DRIVEN BY ghactrl FROM OUTSIDE.
+# A DEDICATED CONSOLE WORKFLOW: checkout + the ghactrl action, nothing else.
 #
-# `easydev-org/ghactrl/action@main` runs the ghactrl-agent in this job: it dials the ghactrl-server,
-# adopts this job's git identity, and serves a live control console to an operator. An operator outside
-# GitHub (ghactrl-cli, holding the server's operator key) joins by `jobname` and runs shell lines here.
-# The step returns at once; add `sleep` after it to keep the runner for the operator.
+# easydev-org/ghactrl/action runs the agent in the FOREGROUND, so this step IS the console: it blocks
+# until the job ends. An operator outside GitHub (ghactrl-cli, holding the server's operator key) joins
+# by `jobname` and runs shell lines here. No `sleep` is needed (foreground mode).
 #
-# DISPATCH IT WITH `ghactrl-cli`, NOT BY HAND: `ghactrl-cli dispatch` mints the one-time `secret` from
-# the server and fills the three required inputs (jobname/secret/server). A push or schedule can never
-# start a console, and the secret cannot be hardcoded.
+# DISPATCH IT WITH `ghactrl-cli`, NOT BY HAND: `ghactrl-cli dispatch` mints the one-time secret from the
+# server and fills the three required inputs (jobname/secret/server); `os` picks the runner.
 #
 #   ghactrl-cli dispatch --target android --job myjob --user agent-A
-#   ghactrl-cli operator --job myjob                     # interactive
 #   ghactrl-cli operator --job myjob --exec "df -h; nproc"
 #
-# NO token or url is committed here: the action reads jobname/secret/server from the DISPATCH INPUTS.
+# NO token or url is committed: the action reads jobname/secret/server from the DISPATCH INPUTS.
 
 on:
   workflow_dispatch:
@@ -29,6 +26,10 @@ on:
       server:
         required: true
         type: string
+      os:
+        required: false
+        type: string
+        default: ubuntu-24.04
       proxy-target:
         required: false
         type: string
@@ -38,16 +39,13 @@ permissions:
 
 jobs:
   console:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.os }}
     timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
 
-      - name: attach the ghactrl dev console
+      - name: ghactrl console (foreground: this step is the console)
         uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.1
+          release: v0.0.3
           proxy-target: ${{ inputs.proxy-target }}
-
-      - name: hold the runner while the operator works
-        run: sleep 3540
