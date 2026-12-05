@@ -145,6 +145,66 @@ async def _wait_agent(vm, step) -> None:
         await step.sleep(10)
 
 
+def _diagnose(disk: pathlib.Path) -> None:
+    """Dump what the boot did to the disk, with debugfs, into the live log.
+
+    THE AGENT NOT CONNECTING IS THE ONLY FAILURE THIS STAGE HAS HAD, and the disk itself says why:
+    whether the initrd hook's log was written, whether Android kept the files, and what the agent's
+    own log shows. Printing it here means the answer is in the check-run text, not a lost artifact.
+    """
+    tool_off = None
+    try:
+        import struct
+        raw = disk
+        conv = None
+        if disk.suffix == ".qcow2":
+            conv = disk.with_suffix(".diag.raw")
+            subprocess.run(["qemu-img", "convert", "-S", "4096", "-O", "raw", str(disk), str(conv)],
+                           check=True)
+            raw = conv
+        with open(raw, "rb") as f:
+            f.seek(512)
+            hdr = f.read(512)
+            if hdr[0:8] != b"EFI PART":
+                say("diagnose: not a GPT disk")
+                return
+            elba = struct.unpack_from("<Q", hdr, 72)[0]
+            num = struct.unpack_from("<I", hdr, 80)[0]
+            esz = struct.unpack_from("<I", hdr, 84)[0]
+            f.seek(elba * 512)
+            best = None
+            for _ in range(num):
+                e = f.read(esz)
+                if len(e) < 128 or e[0:16] == b"\x00" * 16:
+                    continue
+                first = struct.unpack_from("<Q", e, 32)[0]
+                last = struct.unpack_from("<Q", e, 40)[0]
+                sz = (last - first + 1) * 512
+                if best is None or sz > best[0]:
+                    best = (sz, first)
+            tool_off = best[1] * 512
+        target = "%s?offset=%d" % (raw, tool_off)
+        for path in ("/android-2024-10-11/scripts",
+                     "/android-2024-10-11/data/local/tmp",
+                     "/android-2024-10-11"):
+            out = subprocess.run(["debugfs", "-R", "ls -l %s" % path, target],
+                                 capture_output=True, text=True)
+            say("diagnose %s:\n%s" % (path, (out.stdout or out.stderr)[:800]))
+        for logp in ("/android-2024-10-11/easyvm-hook.log",
+                     "/android-2024-10-11/data/local/tmp/easyvm-hook.log",
+                     "/android-2024-10-11/data/local/tmp/easyvm-agent.log",
+                     "/android-2024-10-11/easyvm-agent.log"):
+            out = subprocess.run(["debugfs", "-R", "cat %s" % logp, target],
+                                 capture_output=True, text=True)
+            body = (out.stdout or "")[:1200]
+            if body.strip():
+                say("diagnose %s:\n%s" % (logp, body))
+        if conv:
+            os.unlink(conv)
+    except Exception as e:  # noqa: BLE001 - a diagnostic must never mask the real error
+        say("diagnose failed: %s" % e)
+
+
 async def _run(vm, work: pathlib.Path) -> None:
     disk = work / "disk.qcow2"
     if not disk.exists():
@@ -169,8 +229,17 @@ async def _run(vm, work: pathlib.Path) -> None:
                         overlay=False, timeout_sec=900)
         step.note("qemu answered")
 
-    async with budget(AGENT_BUDGET, "wait for the agent to dial the daemon") as step:
-        await _wait_agent(vm, step)
+    try:
+        async with budget(AGENT_BUDGET, "wait for the agent to dial the daemon") as step:
+            await _wait_agent(vm, step)
+    except Exception:
+        # THE AGENT DID NOT CONNECT: stop, then read the disk and say what the boot actually did.
+        try:
+            await vm.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        _diagnose(disk)
+        raise
 
     async with budget(PROVE_BUDGET, "configure and prove over the agent") as step:
         async def sh(cmd: str, expect: str | None = None, timeout: float = 60.0) -> str:
