@@ -185,14 +185,11 @@ def _diagnose(disk: pathlib.Path) -> None:
             tool_off = best[1] * 512
         target = "%s?offset=%d" % (raw, tool_off)
         for path in ("/android-2024-10-11/scripts",
-                     "/android-2024-10-11/data/local/tmp",
                      "/android-2024-10-11"):
             out = subprocess.run(["debugfs", "-R", "ls -l %s" % path, target],
                                  capture_output=True, text=True)
             say("diagnose %s:\n%s" % (path, (out.stdout or out.stderr)[:800]))
         for logp in ("/android-2024-10-11/easyvm-hook.log",
-                     "/android-2024-10-11/data/local/tmp/easyvm-hook.log",
-                     "/android-2024-10-11/data/local/tmp/easyvm-agent.log",
                      "/android-2024-10-11/easyvm-agent.log"):
             out = subprocess.run(["debugfs", "-R", "cat %s" % logp, target],
                                  capture_output=True, text=True)

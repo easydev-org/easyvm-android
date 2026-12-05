@@ -43,22 +43,23 @@ import subprocess
 import sys
 import tempfile
 
-# THE HOOK. Runs from the initrd's `/src/scripts` glob (so it MUST live at <root>/scripts/). It starts a
-# STATIC agent from `<root>/data/local/tmp/` (inside `data/`, which Android keeps as /data; a sibling of
-# kernel/system.img is DELETED at boot - MEASURED), with `setsid` so it survives switch_root; it retries
-# the dial (covering the seconds before the guest's network is up).
+# THE HOOK. Runs from the initrd's `/src/scripts` glob (SRC=/android-2024-10-11, so it lives at
+# <root>/scripts/). The initrd mounts the partition READ-ONLY, so it remounts rw first (for the logs).
+# The agent is a STATIC binary at <root>/easyvm-agent (a plain file at the top of <root>, which SURVIVES
+# a boot - MEASURED; `data/local/tmp` and a sibling dir do NOT). `setsid` survives switch_root; it
+# retries the dial, covering the seconds before Android's DHCP brings the network up.
 HOOK = r"""#!/system/bin/sh
 # easyvm android boot hook - start the easyvm-agent, which dials the daemon's reverse listener.
 # Written by android-disk-config.py; see that file for why this runs from the initrd /scripts hook.
-D=/mnt/android-2024-10-11/data/local/tmp
-mkdir -p "$D" 2>/dev/null || true
-echo "easyvm android hook ran at $(date) (host=__AGENT_HOST__)" >> "$D/easyvm-hook.log" 2>/dev/null || true
-if [ -x "$D/easyvm-agent" ]; then
+R=/mnt/android-2024-10-11
+mount -o remount,rw /mnt 2>/dev/null || true
+echo "easyvm android hook ran at $(date) (host=__AGENT_HOST__)" >> "$R/easyvm-hook.log" 2>/dev/null || true
+if [ -x "$R/easyvm-agent" ]; then
     pkill -f "easyvm-agent -connect" >/dev/null 2>&1 || true
-    setsid "$D/easyvm-agent" -connect __AGENT_HOST__ </dev/null >>"$D/easyvm-agent.log" 2>&1 &
-    echo "easyvm android hook spawned the agent (pid $!)" >> "$D/easyvm-hook.log" 2>/dev/null || true
+    setsid "$R/easyvm-agent" -connect __AGENT_HOST__ </dev/null >>"$R/easyvm-agent.log" 2>&1 &
+    echo "easyvm android hook spawned the agent (pid $!)" >> "$R/easyvm-hook.log" 2>/dev/null || true
 else
-    echo "easyvm android hook: $D/easyvm-agent is MISSING or not executable" >> "$D/easyvm-hook.log" 2>/dev/null || true
+    echo "easyvm android hook: $R/easyvm-agent is MISSING or not executable" >> "$R/easyvm-hook.log" 2>/dev/null || true
 fi
 """
 
@@ -148,7 +149,7 @@ def main(argv=None) -> int:
 
     rp = a.root_path.rstrip("/")
     hook_path = rp + "/scripts/easyvm-boot.sh"
-    agent_path = rp + "/data/local/tmp/easyvm-agent"
+    agent_path = rp + "/easyvm-agent"
     hook = HOOK.replace("__AGENT_HOST__", a.agent_host)
 
     hook_tmp = tempfile.mktemp()
@@ -167,7 +168,7 @@ def main(argv=None) -> int:
     for part in rp_parts:
         cur += "/" + part
         debugfs(target, "mkdir %s" % cur)
-    for sub in ("/scripts", "/data", "/data/local", "/data/local/tmp"):
+    for sub in ("/scripts",):
         debugfs(target, "mkdir %s%s" % (rp, sub))
     # 2) the hook: rm (ignore missing) then write, then chmod
     debugfs(target, "rm %s" % hook_path)
@@ -180,7 +181,7 @@ def main(argv=None) -> int:
 
     # VERIFY BY READING BACK - a failed `write` (e.g. a missing directory) prints to stderr but debugfs
     # still exits 0, so a listing that NAMES both files is the only proof they are there.
-    listing = debugfs(target, "ls -l %s/scripts" % rp, "ls -l %s/data/local/tmp" % rp)
+    listing = debugfs(target, "ls -l %s/scripts" % rp, "ls -l %s" % rp)
     print(listing)
     if "easyvm-boot.sh" not in listing or "easyvm-agent" not in listing:
         die("the files did not land (write failed):\n" + listing)
