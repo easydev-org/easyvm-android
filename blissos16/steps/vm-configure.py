@@ -97,6 +97,20 @@ async def _agent(vm, line: str, timeout: float = 60.0):
     return await vm.agent("/exec", body={"sh": line}, timeout=timeout)
 
 
+def _probe(disk: pathlib.Path, label: str) -> None:
+    """Print system.img stat + hook/agent presence (the tool's --probe), for the two-boot diagnosis.
+
+    THIS IS THE MEASUREMENT: if system.img's mtime/size changes across boot #2 and scripts/ + the agent
+    are gone, the disk re-provisions on EVERY boot; if boot #2 keeps them, the wipe was FIRST-boot-only
+    (Android's initial /data setup) and injecting after a provisioning boot is the fix.
+    """
+    tool = REPO_ROOT / "tools/android-disk-config.py"
+    r = subprocess.run([sys.executable, str(tool), str(disk), "--probe"],
+                       capture_output=True, text=True)
+    out = (r.stdout or "") + (r.stderr or "")
+    say("=== PROBE %s (%s) ===\n%s" % (label, disk.name, out[-1600:]))
+
+
 def _install_hook(disk: pathlib.Path, agent: pathlib.Path) -> None:
     """Write the boot hook + the static agent into the disk's ext4 partition, in place.
 
@@ -213,14 +227,42 @@ async def _run(vm, work: pathlib.Path) -> None:
     hostname = os.environ.get("hostname", "easyvm-bliss")
     timezone = os.environ.get("timezone", "America/Los_Angeles")
 
-    # 1) PUT THE AGENT AND ITS BOOT HOOK IN THE DISK, before it boots. The disk is edited in place
-    #    (the pulled copy in the work dir), then booted as-is - no overlay.
+    # = A TWO-BOOT PROVISIONING EXPERIMENT (MEASURED, not assumed) ======================
+    # The install disk was observed to rewrite system.img and drop an injected /scripts on boot. The
+    # question: is that FIRST-boot-only (Android's initial /data setup) or EVERY boot? So:
+    #   1. probe the disk as pulled              (before any boot)
+    #   2. boot #1 - a plain provisioning boot, NO hook injected; let it settle; stop
+    #   3. probe                                (did system.img change? did /data appear?)
+    #   4. inject the hook + agent
+    #   5. probe                                (the files are on the disk)
+    #   6. boot #2 - the hook should start the agent and dial the daemon
+    #   7. probe after boot #2 (only on failure)  (did the hook/agent survive THIS boot?)
+    # If boot #2 keeps the files and the agent connects, injecting AFTER a provisioning boot is the fix.
+    # If boot #2 again wipes them, the disk re-provisions on every boot and the hook must live somewhere
+    # Android does not touch.
     agent = _download_agent(work)
-    _install_hook(disk, agent)
 
-    # 2) BOOT. The hook starts the agent in the initrd; Android's DHCP then brings the network up and
-    #    the agent dials the daemon's reverse listener. Nothing is typed, nothing is pushed over adb.
-    async with budget(BOOT_BUDGET, "boot the installed disk") as step:
+    _probe(disk, "0-pulled")
+
+    async with budget(BOOT_BUDGET, "boot #1: a plain provisioning boot (no hook yet)") as step:
+        await vm.launch(disk=str(disk),
+                        args=[a.format(disk=str(disk), fmt=fmt) for a in BOOT_ARGS],
+                        overlay=False, timeout_sec=900)
+        step.note("qemu answered; letting Android finish its first-boot /data setup")
+        # Give Android time to create/populate /data and finish its initial setup. There is no agent on
+        # this boot, so a fixed settle is the only signal; 120 s is generous for a local kvm boot.
+        await step.sleep(120)
+    try:
+        await vm.stop()
+    except Exception:  # noqa: BLE001
+        pass
+    _probe(disk, "1-after-boot")
+
+    # NOW inject, on the (hopefully provisioned) disk.
+    _install_hook(disk, agent)
+    _probe(disk, "2-injected")
+
+    async with budget(BOOT_BUDGET, "boot #2: the provisioned disk, with the hook") as step:
         await vm.launch(disk=str(disk),
                         args=[a.format(disk=str(disk), fmt=fmt) for a in BOOT_ARGS],
                         overlay=False, timeout_sec=900)
@@ -230,11 +272,12 @@ async def _run(vm, work: pathlib.Path) -> None:
         async with budget(AGENT_BUDGET, "wait for the agent to dial the daemon") as step:
             await _wait_agent(vm, step)
     except Exception:
-        # THE AGENT DID NOT CONNECT: stop, then read the disk and say what the boot actually did.
+        # THE AGENT DID NOT CONNECT: stop, then read the disk and say what boot #2 actually did.
         try:
             await vm.stop()
         except Exception:  # noqa: BLE001
             pass
+        _probe(disk, "3-after-boot2")
         _diagnose(disk)
         raise
 

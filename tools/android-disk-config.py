@@ -119,15 +119,20 @@ def debugfs(disk_with_offset: str, *cmds: str) -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="android-disk-config.py")
     ap.add_argument("disk", help="the installed Android disk (raw or qcow2 -> converted to raw)")
-    ap.add_argument("--agent", required=True, help="the static linux/amd64 easyvm-agent binary")
+    ap.add_argument("--agent", default="", help="the static linux/amd64 easyvm-agent binary (install)")
     ap.add_argument("--agent-host", default="172.30.0.1:47590",
                     help="the bridge:port the agent dials (default the daemon's reverse listener)")
     ap.add_argument("--root-path", default="/android-2024-10-11",
                     help="the installed Android dir on the ext4 partition (kdir= in GRUB)")
     ap.add_argument("--dry-run", action="store_true")
+    # --probe: DO NOT EDIT. Print what is on the partition now (system.img size/mtime/ctime, whether
+    # scripts/ and the agent survived) so a two-boot test can compare before/after. This is the
+    # diagnosis for "does the disk re-provision on every boot".
+    ap.add_argument("--probe", action="store_true",
+                    help="print system.img stat + scripts/agent presence, change nothing")
     a = ap.parse_args(argv)
 
-    if not os.path.isfile(a.agent):
+    if not a.probe and not os.path.isfile(a.agent):
         die("no agent at %s" % a.agent)
     disk = a.disk
     tmp_raw = None
@@ -145,11 +150,30 @@ def main(argv=None) -> int:
 
     off = partition_offset(work_path)
     target = "%s?offset=%d" % (work_path, off)
-    print("partition offset: %d bytes; editing %s" % (off, target))
 
     rp = a.root_path.rstrip("/")
     hook_path = rp + "/scripts/easyvm-boot.sh"
     agent_path = rp + "/easyvm-agent"
+
+    if a.probe:
+        # REPORT, DON'T EDIT. system.img's size+mtime and whether scripts/ + the agent survived tell a
+        # two-boot test whether the disk re-provisions.
+        print("PROBE target=%s" % target)
+        for p in ("%s/system.img" % rp, "%s/scripts/easyvm-boot.sh" % rp, "%s/easyvm-agent" % rp,
+                  rp + "/scripts"):
+            out = subprocess.run(["debugfs", "-R", "stat %s" % p, target],
+                                 capture_output=True, text=True)
+            txt = out.stdout or out.stderr or ""
+            if "Inode:" in txt and "not found" not in txt.lower():
+                # keep the size/mtime/ctime lines
+                keep = [ln.strip() for ln in txt.splitlines()
+                        if any(k in ln for k in ("Inode:", "Size:", "mtime", "ctime", "crtime"))]
+                print("PROBE %s: present | %s" % (p, " ; ".join(keep)))
+            else:
+                print("PROBE %s: ABSENT" % p)
+        return 0
+
+    print("partition offset: %d bytes; editing %s" % (off, target))
     hook = HOOK.replace("__AGENT_HOST__", a.agent_host)
 
     hook_tmp = tempfile.mktemp()
